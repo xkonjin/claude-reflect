@@ -1,45 +1,8 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+claude-reflect: two-stage self-learning plugin for Claude Code. Hooks capture corrections automatically; `/reflect` processes them with human review before writing to CLAUDE.md.
 
-## Project Overview
-
-claude-reflect is a Claude Code plugin that implements a two-stage self-learning system:
-1. **Capture Stage** (automatic): Hooks detect correction patterns in user prompts and queue them
-2. **Process Stage** (manual): `/reflect` command processes queued learnings with human review and writes to CLAUDE.md files
-
-## Architecture
-
-```
-.claude-plugin/plugin.json  → Plugin manifest, points to hooks
-hooks/hooks.json            → Hook definitions (PreCompact, PostToolUse)
-scripts/                    → Python scripts for hooks and extraction
-scripts/lib/                → Shared utilities (reflect_utils.py)
-scripts/legacy/             → Deprecated bash scripts (for reference)
-commands/*.md               → Skill definitions for /reflect, /reflect-skills, /skip-reflect, /view-queue
-SKILL.md                    → Context provided when plugin is invoked
-tests/                      → Test suite (pytest)
-```
-
-### Data Flow
-
-1. User prompt → `capture_learning.py` (UserPromptSubmit hook) → `~/.claude/learnings-queue.json`
-2. `/reflect` command → reads queue + scans sessions → filters/dedupes → writes to CLAUDE.md/AGENTS.md
-3. Session files live at `~/.claude/projects/[PROJECT_FOLDER]/*.jsonl`
-
-### Key Files
-
-- `scripts/lib/reflect_utils.py`: Shared utilities (paths, queue ops, regex pattern detection)
-- `scripts/lib/semantic_detector.py`: AI-powered semantic analysis via `claude -p`
-- `scripts/capture_learning.py`: Pattern detection (correction, positive, explicit markers) with confidence scoring
-- `scripts/check_learnings.py`: PreCompact hook that backs up queue before context compaction
-- `scripts/extract_session_learnings.py`: Extracts user messages from session JSONL files
-- `scripts/extract_tool_rejections.py`: Extracts user corrections from tool rejections
-- `scripts/compare_detection.py`: Compare regex vs semantic detection on session data
-- `commands/reflect.md`: Main skill - 850+ line document defining the /reflect workflow
-- `commands/reflect-skills.md`: Skill discovery - AI-powered pattern detection from sessions
-
-## Development Commands
+## Commands
 
 ```bash
 # Test capture hook with simulated input
@@ -48,8 +11,11 @@ echo '{"prompt":"no, use gpt-5.1 not gpt-5"}' | python3 scripts/capture_learning
 # View current learnings queue
 cat ~/.claude/learnings-queue.json
 
-# Test session extraction
+# Test session extraction (corrections only)
 python3 scripts/extract_session_learnings.py ~/.claude/projects/[PROJECT]/*.jsonl --corrections-only
+
+# Compare regex vs semantic detection on a project
+python scripts/compare_detection.py --project .
 
 # Run tests
 python -m pytest tests/ -v
@@ -58,62 +24,33 @@ python -m pytest tests/ -v
 echo "[]" > ~/.claude/learnings-queue.json
 ```
 
-## Plugin Structure
+## Architecture
 
-The plugin registers via `.claude-plugin/plugin.json`:
-- Hooks are defined in `hooks/hooks.json`
-- Commands (skills) are markdown files in `commands/`
-- `SKILL.md` provides context when the plugin is active
-
-### Hook Events
-
-| Hook | Script | Purpose |
-|------|--------|---------|
-| SessionStart | `session_start_reminder.py` | Show pending learnings reminder |
-| UserPromptSubmit | `capture_learning.py` | Detect corrections and queue them |
-| PreCompact | `check_learnings.py` | Backup queue before compaction |
-| PostToolUse (Bash) | `post_commit_reminder.py` | Remind to /reflect after commits |
-
-## Detection Methods
-
-### Regex Patterns (Real-time)
-
-`scripts/lib/reflect_utils.py` defines pattern detection:
-- **Corrections**: "no, use X", "don't use", "stop using", "that's wrong", "actually", "use X not Y"
-- **Positive**: "perfect!", "exactly right", "great approach", "nailed it"
-- **Explicit**: "remember:" prefix (highest confidence)
-
-Confidence scores range 0.60-0.90 based on pattern strength and count.
-
-### Semantic AI Validation (During /reflect)
-
-`scripts/lib/semantic_detector.py` provides AI-powered validation:
-- Uses `claude -p --output-format json` for semantic analysis
-- **Multi-language support** — works for any language, not just English
-- **Better accuracy** — filters out false positives from regex
-- **Cleaner learnings** — extracts concise, actionable statements
-
-Key functions:
-- `semantic_analyze(text)` — analyze single message
-- `validate_queue_items(items)` — batch validate queue items
-
-Fallback: If Claude CLI is unavailable, regex detection is used as fallback.
-
-### Comparison Testing
-
-`scripts/compare_detection.py` compares regex vs semantic detection:
-```bash
-python scripts/compare_detection.py --project .
+```
+.claude-plugin/plugin.json  → Plugin manifest
+hooks/hooks.json            → Hook event registrations
+scripts/                    → Hook scripts + extraction utilities
+scripts/lib/                → reflect_utils.py, semantic_detector.py
+commands/                   → Skill markdown files (/reflect, /reflect-skills, etc.)
+SKILL.md                    → Context injected when plugin is active
+tests/                      → pytest suite (160 tests)
 ```
 
-## Session File Format
+### Data Flow
 
-Session files are JSONL at `~/.claude/projects/[PROJECT_FOLDER]/`:
-- User messages: `{"type": "user", "message": {"content": [{"type": "text", "text": "..."}]}, "isMeta": false}`
-- Tool rejections: `{"type": "user", "message": {"content": [{"type": "tool_result", "is_error": true, "content": "...the user said:\n[feedback]"}]}}`
-- Filter `isMeta: true` to exclude command expansions
+1. User prompt → `capture_learning.py` (UserPromptSubmit) → `~/.claude/learnings-queue.json`
+2. `/reflect` → reads queue + optional session scan → semantic validation → human review → writes CLAUDE.md / AGENTS.md
+3. `/reflect-skills` → scans sessions → AI-powered pattern analysis → generates `commands/*.md` skill files
 
-## Queue Item Structure
+### Session File Format
+
+JSONL at `~/.claude/projects/[PROJECT_FOLDER]/`:
+
+- User messages: `{"type":"user","message":{"content":[{"type":"text","text":"..."}]},"isMeta":false}`
+- Tool rejections: `{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"...the user said:\n[feedback]"}]}}`
+- Filter `isMeta:true` to exclude command expansions
+
+### Queue Item Schema
 
 ```json
 {
@@ -128,55 +65,46 @@ Session files are JSONL at `~/.claude/projects/[PROJECT_FOLDER]/`:
 }
 ```
 
-## Skill Discovery (/reflect-skills)
+## Key Files
 
-Analyzes session history to discover repeating patterns that could become skills.
+| File                                | Purpose                                                  |
+| ----------------------------------- | -------------------------------------------------------- |
+| `scripts/lib/reflect_utils.py`      | Shared paths, queue ops, regex pattern detection         |
+| `scripts/lib/semantic_detector.py`  | AI validation via `claude -p`; falls back to regex       |
+| `scripts/capture_learning.py`       | UserPromptSubmit hook — pattern match + confidence score |
+| `scripts/check_learnings.py`        | PreCompact hook — backup queue before context compaction |
+| `scripts/session_start_reminder.py` | SessionStart hook — remind if queue non-empty            |
+| `scripts/post_commit_reminder.py`   | PostToolUse hook — nudge to /reflect after commits       |
+| `commands/reflect.md`               | 850+ line /reflect workflow definition                   |
+| `commands/reflect-skills.md`        | /reflect-skills skill discovery workflow                 |
+| `hooks/hooks.json`                  | Hook event → script bindings                             |
 
-**Design Principles:**
-- **AI-powered** — Claude uses reasoning to identify patterns, not regex
-- **Semantic similarity** — detects same intent across different phrasings
-- **Human-in-the-loop** — user approves before skill generation
+## Detection Patterns
 
-**Usage:**
-```bash
-/reflect-skills              # Analyze last 14 days
-/reflect-skills --days 30    # Analyze last 30 days
-/reflect-skills --dry-run    # Preview without generating files
-```
+| Pattern                     | Example                       | Confidence |
+| --------------------------- | ----------------------------- | ---------- |
+| `no, use X` / `use X not Y` | "no, use gpt-5.1 not gpt-5"   | 0.70–0.85  |
+| `don't use`                 | "don't use var, use let"      | 0.70–0.85  |
+| `remember:` prefix          | "remember: always test first" | 0.90       |
+| `actually...`               | "actually, I meant..."        | 0.65–0.75  |
+| Guardrail patterns          | "don't refactor unless asked" | 0.85–0.90  |
+| Positive feedback           | "perfect!", "nailed it"       | 0.70       |
 
-**What it detects:**
-- Workflow patterns (repeated multi-step sequences)
-- Misunderstanding patterns (corrections that could become guardrails)
-- Intent similarity (same goal, different wording)
+## Output Targets
 
-## Skill Improvement Routing
+`/reflect` can route learnings to:
 
-When running `/reflect`, corrections made during skill execution can be routed back to the skill file itself.
+- `~/.claude/CLAUDE.md` — global rules
+- `./CLAUDE.md` — project-specific rules
+- `./AGENTS.md` — industry-standard format
+- `.claude/commands/*.md` — skill file routing (when correction follows a skill invocation)
 
-**How it works:**
-1. `/reflect` detects when a correction followed a skill invocation (e.g., `/deploy`)
-2. Claude reasons about whether the correction relates to the skill's workflow
-3. User is offered routing options: skill file | CLAUDE.md | both
-4. Skill file is updated in the appropriate section (steps, guardrails, etc.)
+## Anti-Patterns
 
-**Example:**
-```
-User: /deploy
-Claude: [deploys without running tests]
-User: "no, always run tests before deploying"
-
-→ /reflect detects this relates to /deploy
-→ Offers to add "Run tests before deploying" to commands/deploy.md
-→ Skill file updated with new step in workflow
-```
-
-## Platform Support
-
-- **macOS**: Fully supported
-- **Linux**: Fully supported
-- **Windows**: Fully supported (native Python, no WSL required)
-
-Requires Python 3.6+.
+- Do not run `/reflect` expecting it to auto-approve — human review is required by design
+- Do not edit `~/.claude/learnings-queue.json` manually while a session is running (race condition with hooks)
+- Do not skip semantic validation step — regex alone produces false positives
+- Do not commit session JSONL files — they contain full conversation history
 
 ## Releasing
 
